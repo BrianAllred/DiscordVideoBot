@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text;
 using Discord;
+using Discord.Net;
 using Discord.WebSocket;
 using DiscordVideoBot.Services;
 using DiscordVideoBot.Utilities;
@@ -129,6 +130,22 @@ public class MessageHandler
             return;
         }
 
+        var isTranscode = action == "transcode";
+        // The link only goes out in DMs. Check before taking the choice, so the user can allow DMs and press the button again.
+        if (!isTranscode && !pending.Download.IsDm)
+        {
+            try
+            {
+                await client.SendDm(pending.Download, "Uploading your original video. I'll send the link here when it's ready.");
+            }
+            catch (HttpException ex) when (ex.CannotDm())
+            {
+                logger.LogInformation("Can't DM user {UserId} ({Error})", userId, ex.Message);
+                await component.RespondAsync("I can't DM you the link. Allow direct messages from this server's members, then press \"Get original\" again.", ephemeral: true);
+                return;
+            }
+        }
+
         // Taking the choice stops the expiry from deleting the file while it's in use, and makes a double click a no-op.
         if (!DownloadManager.PendingTranscodeChoices.TryRemove(pendingId, out _))
         {
@@ -136,15 +153,13 @@ public class MessageHandler
             return;
         }
 
-        var isTranscode = action == "transcode";
-
         // Acknowledge the interaction by swapping the buttons for a status,
         // then do the heavy work off the gateway task
         try
         {
             await component.UpdateAsync(msg =>
             {
-                msg.Content = isTranscode ? "Transcoding, please wait." : "Uploading the original video, please wait.";
+                msg.Content = isTranscode ? "Transcoding, please wait." : "Uploading the original video. I'll DM you the link.";
                 msg.Components = new ComponentBuilder().Build();
             });
         }
@@ -199,27 +214,19 @@ public class MessageHandler
 
     private async Task HandleDownload(SocketUserMessage message, string messageText)
     {
-        var isDm = message.Channel is IDMChannel;
-        var reply = QueueDownloads(new DownloadInfo
-        {
-            ChannelId = message.Channel.Id,
-            ReplyId = message.Id,
-            UserId = message.Author.Id,
-            FileSizeLimit = GetFileSizeLimit((message.Channel as SocketGuildChannel)?.Guild.Id),
-            IsDm = isDm
-        }, messageText);
-
-        // Messages can't get ephemeral replies, so guild requests get their status in DMs.
-        if (isDm)
-        {
-            await message.ReplyAsync(reply);
-        }
-        else
-        {
-            var dmChannel = await message.Author.CreateDMChannelAsync();
-            await dmChannel.SendMessageAsync(reply);
-        }
+        var request = Request(message);
+        await client.ReplyPrivately(request, QueueDownloads(request, messageText), logger);
     }
+
+    // Messages can't get ephemeral replies, so replies to requests made in servers go to DMs.
+    private DownloadInfo Request(SocketUserMessage message) => new()
+    {
+        ChannelId = message.Channel.Id,
+        ReplyId = message.Id,
+        UserId = message.Author.Id,
+        FileSizeLimit = GetFileSizeLimit((message.Channel as SocketGuildChannel)?.Guild.Id),
+        IsDm = message.Channel is IDMChannel
+    };
 
     // Queues every URL in the text and returns the status reply.
     private string QueueDownloads(DownloadInfo request, string messageText)
@@ -318,11 +325,12 @@ public class MessageHandler
 
     private async Task HandleHelp(SocketUserMessage message)
     {
+        var request = Request(message);
         foreach (var text in HelpMessages((message.Channel as SocketGuildChannel)?.Guild.Id))
         {
             try
             {
-                await message.ReplyAsync(text);
+                await client.ReplyPrivately(request, text, logger);
             }
             catch (Exception ex)
             {

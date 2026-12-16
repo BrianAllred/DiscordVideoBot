@@ -4,13 +4,13 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Channels;
 using Discord;
-using Discord.Net;
 using Discord.WebSocket;
 using FFMpegCore;
 using FFMpegCore.Arguments;
 using FFMpegCore.Enums;
 using FFMpegCore.Exceptions;
 using DiscordVideoBot.Services;
+using DiscordVideoBot.Utilities;
 using static DiscordVideoBot.Utilities.Enums;
 
 namespace DiscordVideoBot.Workers;
@@ -50,48 +50,12 @@ public class DownloadManager
         }
     }
 
-    /// <summary>
-    /// Sends an informational (non-result) message only the requester sees.
-    /// Goes through <paramref name="interaction"/> (default: the /download command) while its token is valid, ephemeral in guilds.
-    /// Otherwise it goes to the user's DMs, replying to the request if it was made there.
-    /// </summary>
-    private async Task SendInfo(DownloadInfo download, string text, MessageComponent? components = null, SocketInteraction? interaction = null)
-    {
-        if (await TryFollowup(interaction ?? download.Command, i => i.FollowupAsync(text, components: components, ephemeral: !i.IsDMInteraction)))
-            return;
-
-        var user = await client.GetUserAsync(download.UserId);
-        if (user == null) return;
-        var dmChannel = await user.CreateDMChannelAsync();
-        await dmChannel.SendMessageAsync(text,
-            messageReference: download.IsDm && download.ReplyId != 0 ? new MessageReference(download.ReplyId) : null,
-            components: components);
-    }
-
-    // Interaction tokens expire after 15 minutes. Returns false when the interaction can't be used, so the caller falls back.
-    private async Task<bool> TryFollowup(SocketInteraction? interaction, Func<SocketInteraction, Task> followup)
-    {
-        if (interaction is not { IsValidToken: true }) return false;
-
-        try
-        {
-            await followup(interaction);
-            return true;
-        }
-        // Only an expired token falls back.
-        catch (HttpException ex) when (ex.DiscordCode is DiscordErrorCode.InvalidWebhookToken or DiscordErrorCode.UnknownWebhook)
-        {
-            logger.LogInformation("Interaction no longer usable ({Error}), falling back to a normal message", ex.Message);
-            return false;
-        }
-    }
-
     // Error replies must not throw, or they'd hide the original error.
     private async Task ReplyError(DownloadInfo download, string text, SocketInteraction? interaction = null)
     {
         try
         {
-            await SendInfo(download, text, interaction: interaction);
+            await client.ReplyPrivately(download, text, logger, interaction: interaction);
         }
         catch (Exception ex)
         {
@@ -144,7 +108,7 @@ public class DownloadManager
             {
                 var replyBuilder = new StringBuilder("Failed to find video, are you sure this website/format is supported?\n\n");
                 replyBuilder.AppendLine("Please check the list of supported sites [here](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md).");
-                await SendInfo(download, replyBuilder.ToString());
+                await client.ReplyPrivately(download, replyBuilder.ToString(), logger);
                 return;
             }
 
@@ -166,15 +130,15 @@ public class DownloadManager
                     .WithButton("Transcode for Discord", $"transcode:{pendingId}", ButtonStyle.Primary)
                     .WithButton("Get original", $"original:{pendingId}", ButtonStyle.Secondary);
 
-                await SendInfo(download,
+                await client.ReplyPrivately(download,
                     "This video needs transcoding to send via Discord.\n\nTranscoding will reduce quality, especially for large/long videos.\n\nWhat would you like to do?",
-                    builder.Build());
+                    logger, builder.Build());
                 return;
             }
 
             if (needTranscode)
             {
-                await SendInfo(download, $"Video `{download.VideoUrl}` must be transcoded, please wait.");
+                await client.ReplyPrivately(download, $"Video `{download.VideoUrl}` must be transcoded, please wait.", logger);
                 filePath = await TranscodeVideo(filePath, download.FileSizeLimit);
             }
 
@@ -200,7 +164,7 @@ public class DownloadManager
         var text = download.IsDm ? null : $"From {MentionUtils.MentionUser(download.UserId)}";
 
         // The /download reply is ephemeral, so the video goes out as its own followup that everyone sees.
-        if (await TryFollowup(download.Command, i => i.FollowupWithFileAsync(filePath, text: text)))
+        if (await download.Command.TryFollowup(i => i.FollowupWithFileAsync(filePath, text: text), logger))
             return;
 
         var channel = await client.GetChannelAsync(download.ChannelId) as IMessageChannel;
@@ -211,7 +175,7 @@ public class DownloadManager
 
     /// <summary>
     /// The caller must have removed <paramref name="pending"/> from <see cref="PendingTranscodeChoices"/>.
-    /// <paramref name="choice"/> is the button press, used to reply to the requester.
+    /// <paramref name="choice"/> is the button press, used for error replies.
     /// </summary>
     public async Task HandleTranscodeChoice(PendingTranscode pending, bool transcode, SocketInteraction choice)
     {
@@ -228,8 +192,8 @@ public class DownloadManager
             var presignedUrl = await s3.UploadAndGetPresignedUrl(pending.FilePath, objectKey);
             var expiryDays = s3.PresignExpiryDays;
 
-            // Anyone with the link can download the video, so it only goes to the requester.
-            await SendInfo(download, $"Here's your original video. This link expires in {expiryDays} day{(expiryDays != 1 ? "s" : "")}:\n{presignedUrl}", interaction: choice);
+            // Anyone with the link can download the video, so it only goes to the requester's DMs, which the button handler checked.
+            await client.SendDm(download, $"Here's your original video. This link expires in {expiryDays} day{(expiryDays != 1 ? "s" : "")}:\n{presignedUrl}");
         }
         catch (Exception ex)
         {
