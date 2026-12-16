@@ -5,7 +5,7 @@ RUN dotnet restore
 COPY . .
 RUN dotnet publish -c Release -o /app --self-contained false
 
-FROM linuxserver/ffmpeg AS final
+FROM jrottenberg/ffmpeg AS final
 WORKDIR /app
 COPY --from=build /app .
 COPY --from=mcr.microsoft.com/dotnet/aspnet:11.0 /usr/share/dotnet /usr/share/dotnet
